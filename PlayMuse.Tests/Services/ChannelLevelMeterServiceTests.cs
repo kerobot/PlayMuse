@@ -76,6 +76,59 @@ public class ChannelLevelMeterServiceTests
     }
 
     [Fact]
+    public void GetLevels_WithCoarseCallbackInterval_DoesNotTimeoutPrematurely()
+    {
+        // 排他モードのように PushSamples の呼び出し間隔が粗い(約200ms)場合でも、
+        // 固定150msタイムアウトで誤って無音判定されないことを確認する。
+        var service = new ChannelLevelMeterService();
+        var format = new WaveFormat(44100, 16, 2);
+        var buffer = BuildInt16Samples(2, short.MaxValue, short.MaxValue);
+
+        service.PushSamples(buffer, format);
+        Thread.Sleep(200);
+        service.PushSamples(buffer, format);
+        Thread.Sleep(200);
+        service.PushSamples(buffer, format);
+
+        // 直近のPushSamplesから150ms未満しか経過していないため、
+        // 適応的タイムアウトにより無音とは判定されないはず。
+        var (left, right) = service.GetLevels();
+
+        Assert.True(left.Level > 0);
+        Assert.True(right.Level > 0);
+    }
+
+    [Fact]
+    public void GetLevels_WithLongExclusiveStyleBuffer_AppliesMultipleSubChunkSteps()
+    {
+        // 排他モードのように1回のPushSamplesが約300ms分(10msサブチャンク30個分)を一括で含む場合でも、
+        // サブチャンクごとに複数回の追従処理が適用され、共有モードで細かくPushSamplesする場合と
+        // 同程度までレベルが追従することを確認する。
+        var format = new WaveFormat(44100, 16, 2);
+        var frameValue = short.MaxValue;
+
+        var singleStepService = new ChannelLevelMeterService();
+        var shortBuffer = BuildInt16Samples(2, frameValue, frameValue);
+        singleStepService.PushSamples(shortBuffer, format);
+        var (singleStepLeft, _) = singleStepService.GetLevels();
+
+        var multiStepService = new ChannelLevelMeterService();
+        var frameCount = (int)(format.SampleRate * 0.3);
+        var longFrameValues = new short[frameCount * 2];
+        for (var i = 0; i < longFrameValues.Length; i++)
+        {
+            longFrameValues[i] = frameValue;
+        }
+
+        var longBuffer = BuildInt16Samples(2, longFrameValues);
+        multiStepService.PushSamples(longBuffer, format);
+        var (multiStepLeft, _) = multiStepService.GetLevels();
+
+        // 複数ステップが適用された結果、1回分のみ適用した場合よりも目標値に近づいているはず。
+        Assert.True(multiStepLeft.Level > singleStepLeft.Level);
+    }
+
+    [Fact]
     public void Reset_ClearsPeakHoldState()
     {
         var service = new ChannelLevelMeterService();

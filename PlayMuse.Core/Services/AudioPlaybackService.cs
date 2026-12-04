@@ -15,6 +15,17 @@ public sealed class AudioPlaybackService(ILogger<AudioPlaybackService>? logger =
     private const int LatencyMilliseconds = 200;
 
     /// <summary>
+    /// 排他モード専用のレイテンシ（ミリ秒）。
+    /// 排他モードではWasapiPlayerのRead()コールバック間隔が要求レイテンシとほぼ一致する
+    /// （実機計測: Latency=200ms時、Read間隔avg≒196〜200ms、1回あたり約200ms分のバッファ）ため、
+    /// 共有モードと同じ200msを使うと<see cref="ChannelLevelMeterService"/>等のSilenceTimeout(150ms)を
+    /// 常に超過し、レベルメーター/スペクトラムアナライザが「無音判定→次バーストで最大値へ瞬時スナップ」を
+    /// 繰り返す振幅異常が発生する。共有モード（実機計測: Read間隔avg≒10ms、要求レイテンシに依存しない）に
+    /// 近い滑らかさにするため、排他モードはより短いレイテンシを要求する。
+    /// </summary>
+    private const int ExclusiveLatencyMilliseconds = 30;
+
+    /// <summary>
     /// 排他モード解放後、Windowsオーディオエンジン側（特に外部SPDIF機器等）が
     /// 実際にロックを解放するまでの猶予時間（ミリ秒）。
     /// </summary>
@@ -513,7 +524,10 @@ public sealed class AudioPlaybackService(ILogger<AudioPlaybackService>? logger =
         if (spectrumAnalyzer is not null && channelLevelMeter is not null)
         {
             // リサンプル後・WasapiPlayer初期化前の位置で透過的にキャプチャする。
-            waveProvider = new SpectrumTapProvider(waveProvider, spectrumAnalyzer, channelLevelMeter);
+            // logger/diagnosticsLabelは、排他/共有モードでのRead()コールバック間隔・バッファサイズの
+            // 違いを調査するための一時計測用（DEBUGログ有効時のみ出力される）。
+            var diagnosticsLabel = shareModeNative == AudioClientShareMode.Exclusive ? "Exclusive" : "Shared";
+            waveProvider = new SpectrumTapProvider(waveProvider, spectrumAnalyzer, channelLevelMeter, logger, diagnosticsLabel);
         }
 
         if (shareModeNative == AudioClientShareMode.Exclusive)
@@ -527,11 +541,12 @@ public sealed class AudioPlaybackService(ILogger<AudioPlaybackService>? logger =
             waveProvider = workaround;
         }
 
+        var isExclusive = shareModeNative == AudioClientShareMode.Exclusive;
         var builder = new WasapiPlayerBuilder()
             .WithDevice(currentMMDevice!)
             .WithEventSync()
-            .WithLatency(LatencyMilliseconds);
-        builder = shareModeNative == AudioClientShareMode.Exclusive
+            .WithLatency(isExclusive ? ExclusiveLatencyMilliseconds : LatencyMilliseconds);
+        builder = isExclusive
             ? builder.WithExclusiveMode()
             : builder.WithSharedMode();
 
@@ -765,7 +780,8 @@ public sealed class AudioPlaybackService(ILogger<AudioPlaybackService>? logger =
             return;
         }
 
-        _ = Task.Delay(LatencyMilliseconds * 2).ContinueWith(_ =>
+        // このハンドラーは排他モードでのみ発火するため、排他モード用レイテンシを基準に猶予を設ける。
+        _ = Task.Delay(ExclusiveLatencyMilliseconds * 2).ContinueWith(_ =>
         {
             // トラック切り替えなどで output が既に差し替えられている場合は何もしない。
             if (!ReferenceEquals(output, capturedOutput))

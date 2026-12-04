@@ -1,11 +1,3 @@
----
-title: "【C#】WASAPI 排他モード中でもレベルメーターを動かしたい、を Named Pipe で解決してみた"
-emoji: "🎚️"
-type: "tech"
-topics: ["dotnet", "csharp", "wpf", "wasapi", "naudio"]
-published: false
----
-
 ## はじめに
 
 以前「[WASAPI 排他モードでビットパーフェクト再生する音楽プレーヤーを WPF で作ってみた](https://zenn.dev/kerobot/articles/90190d8d203740)」という記事で、自作の音楽プレーヤー PlayMuse を紹介しました。
@@ -271,6 +263,88 @@ private void OnPipeConnectionStateChanged(object? sender, AudioCaptureConnection
 これで、排他モード中は不要なエラーログがぴたりと止まり、共有モードに戻った瞬間には `Resume()` によって即座にループバックキャプチャが再開されるようになりました。「止めるべきときにきちんと止める」というだけのことなのですが、両方のサービスを常時動かしておく設計にしていたぶん、後から気づきにくいポイントだったなと感じています。
 
 新しくキャプチャ開始の経路を追加するときは、`_suspended` のガードを入れ忘れるとまたログが復活してしまうので、ここは今後の自分向けの注意メモでもあります。
+
+## つまずいたところ③：排他モードだとレベルメーターとスペクトラムアナライザの振幅が激しくなる
+
+パイプ経由の連携自体は安定して動くようになったのですが、実際に排他モードで再生しながら MuseWiser を眺めていると、共有モードのときに比べて音量レベルやスペクトラムアナライザの振幅が明らかに激しいことに気づきました。共有モードでは心地よい揺れ方で振幅していたのに、排他モードにするとレベルメーターがレベル3から最大レベルまで激しく上下動してしまう、という状態です。
+
+まず疑ったのは PlayMuse 側（`SpectrumTapProvider` 経由で `ISpectrumAnalyzerService` / `IChannelLevelMeterService` にサンプルを渡している箇所）のコールバック間隔です。デバッグログで実測してみると、原因がはっきりしました。
+
+```
+共有モード: Read間隔(ms) min=9.00 max=12.00 avg=10.xx / バッファサイズ(byte) min=2880 max=2880
+排他モード: Read間隔(ms) min=180.00 max=220.00 avg=200.xx / バッファサイズ(byte) min=57600 max=57600
+```
+
+共有モードでは約10ms・2880byte単位でコールバックが来るのに対し、排他モードでは約200ms・57600byte単位と、一度にまとめて大量のサンプルが渡ってきていたのです。WASAPI の `WithLatency` に排他モードでも共有モードと同じ200msを指定していたのが原因でした。
+
+レベルメーターもスペクトラムアナライザも、内部的には「直近の振幅を目標値として、現在の表示レベルをアタック/リリース係数で少しずつ近づける」という一次遅れフィルタで平滑化しています。ところが、この平滑化処理は「1回のコールバックにつき1回」しか実行していなかったため、コールバック間隔が200msにもなる排他モードでは、更新頻度そのものが共有モードの1/20程度まで落ちてしまい、結果として大きな振幅の飛び（とそれに追従する分、さらに大きく動いているように見える）が発生していました。
+
+加えて、このまとめ読みのために作っていた「無音判定用の固定150msタイムアウト」とも相性が悪く、200ms間隔のコールバックが固定タイムアウトをたびたび超えてしまい、無音と誤判定されてレベルがゼロ近くまで落ち込んでは、次のコールバックでまた一気に跳ね上がる、という挙動も重なっていました。
+
+対応は大きく2段階に分けました。
+
+一つ目は、WASAPI の排他モードレイテンシ自体を短縮することです。排他モード用に専用の定数を切り出し、30msに変更しました。
+
+```csharp
+private const int ExclusiveLatencyMilliseconds = 30;
+private const int LatencyMilliseconds = 200;
+
+// ...
+var latency = isExclusive ? ExclusiveLatencyMilliseconds : LatencyMilliseconds;
+```
+
+これだけでも、実測のコールバック間隔が200ms前後から30ms前後まで短縮され、無音判定の誤発動はかなり収まりました。ただし、排他モードはハードウェアバッファの制約上、共有モードの10msまでは縮められず、依然として共有モードの約3倍の間隔（かつその分バッファサイズも大きい）でコールバックが来る状態でした。
+
+そこで無音判定のほうも、固定タイムアウトではなく「実測した平均コールバック間隔に応じて動的に閾値を引き上げる」方式に変更しました。
+
+```csharp
+private double GetAdaptiveSilenceTimeoutMilliseconds()
+{
+    if (averagePushIntervalMilliseconds <= 0.0)
+    {
+        return MinSilenceTimeoutMilliseconds;
+    }
+
+    var adaptive = averagePushIntervalMilliseconds * SilenceTimeoutIntervalMultiplier;
+    return Math.Clamp(adaptive, MinSilenceTimeoutMilliseconds, MaxSilenceTimeoutMilliseconds);
+}
+```
+
+コールバック間隔そのものを指数移動平均で追跡しておき、その平均値の4倍（ただし150ms〜800msにクランプ）をタイムアウトとして使うようにしたことで、共有モードのような高頻度コールバックでは従来どおり素早く無音判定でき、排他モードのような粗いコールバックでも誤判定しなくなりました。
+
+二つ目は、1回のコールバックに含まれる大量のサンプルを「約10msのサブチャンク」に分割し、その個数ぶんだけ平滑化処理を繰り返し適用するようにしたことです。レベルメーター側は、受信したバッファを10ms相当のフレーム数ごとに区切ってL/Rそれぞれのピーク値をキューに積んでおき、`GetLevels` が呼ばれたタイミングでキューに溜まっている分をまとめて順番に消費します。
+
+```csharp
+var subChunkFrameCount = Math.Max(1, (int)(format.SampleRate * SubChunkMilliseconds / 1000.0));
+// ...フレームを走査しながら、サブチャンク境界ごとにピークをキューへ積む
+
+// GetLevels 側
+foreach (var step in leftSteps)
+{
+    left = BuildLevel(step, ref leftSmoothedLevel, ref leftPeakHoldLevel);
+}
+```
+
+スペクトラムアナライザ側は、FFT自体を10msごとに何度も実行するのはコストが高いため、「直近のFFT結果を目標値として、到着したサブチャンク数ぶんだけ平滑化・ピークホールドの更新を繰り返す」という近似に割り切りました。
+
+```csharp
+private SpectrumBandLevel[] BuildLevels(double[] bandDecibels, int steps)
+{
+    // ...
+    for (var step = 0; step < steps; step++)
+    {
+        var factor = target > smoothedLevels[b] ? LevelAttackFactor : LevelReleaseFactor;
+        smoothedLevels[b] += (target - smoothedLevels[b]) * factor;
+        // ...
+    }
+    // ピーク減衰量も steps 倍にして、見かけ上の更新頻度に合わせる
+    peakLevels[b] = Math.Max(level, peakLevels[b] - PeakDecayPerUpdate * steps);
+}
+```
+
+こうして「排他モードのレイテンシ短縮」「無音タイムアウトの動的化」「サブチャンク単位での複数ステップ平滑化」の3つを組み合わせたことで、排他モードでも共有モードとほぼ同等の滑らかさでレベルメーターとスペクトラムアナライザが表示されるようになりました。
+
+振り返ってみると、最初から「コールバック間隔を実測する」ところから入ったのが結果的に正解でした。平滑化係数（アタック/リリースの比率）だけをいじって誤魔化そうとしていたら、おそらく共有モードの挙動まで崩してしまっていたと思います。タイムアウトや更新頻度といった「時間軸の前提」がモードによって変わる場合は、係数のチューニングより先に、まず実測して前提そのものを疑うべきだと実感しました。
 
 ## 気づき・まとめ
 

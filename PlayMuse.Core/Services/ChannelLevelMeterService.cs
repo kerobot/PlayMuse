@@ -28,8 +28,31 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
     /// この値未満の差であれば最大値へスナップする。これにより音量最大時に最上段が確実に点灯する。</summary>
     private const double LevelSnapToMaxThreshold = 0.05;
 
-    /// <summary>再生停止とみなすまでの、最終サンプル受信からの猶予時間。</summary>
-    private static readonly TimeSpan SilenceTimeout = TimeSpan.FromMilliseconds(150);
+    /// <summary>再生停止とみなすまでの、最終サンプル受信からの猶予時間の下限値。
+    /// WASAPI共有/排他モードでPushSamplesの実際のコールバック間隔が異なる（排他モードの方が粗くなりやすい）ため、
+    /// 下限値はこの値としつつ、実測された平均プッシュ間隔に応じて<see cref="GetAdaptiveSilenceTimeoutMilliseconds"/>で動的に引き上げる。</summary>
+    private const double MinSilenceTimeoutMilliseconds = 150.0;
+
+    /// <summary>適応的な無音判定閾値の上限値。コールバック間隔が異常に開いた場合でも、無限に無音判定を先延ばししないための歯止め。</summary>
+    private const double MaxSilenceTimeoutMilliseconds = 800.0;
+
+    /// <summary>適応的な無音判定閾値を、実測平均プッシュ間隔の何倍に設定するか。</summary>
+    private const double SilenceTimeoutIntervalMultiplier = 4.0;
+
+    /// <summary>実測プッシュ間隔の指数移動平均を更新する係数（0〜1）。大きいほど直近の値に素早く追従する。</summary>
+    private const double PushIntervalAverageFactor = 0.1;
+
+    /// <summary>
+    /// サブチャンク分割の時間幅(ミリ秒)。排他モードのように1回のPushSamplesが数十ms分を一括で届ける場合でも、
+    /// 共有モードの実測間隔(約10ms)相当の粒度でピークを抽出し、表示の滑らかさを揃える。
+    /// </summary>
+    private const double SubChunkMilliseconds = 10.0;
+
+    /// <summary>
+    /// サブチャンクピークキューの最大保持件数。GetLevelsが呼ばれないまま長時間経過した場合にキューが
+    /// 無限に肥大化したり、再生再開時に古いイベントが一気に消化されて不自然な急速遷移になるのを防ぐ。
+    /// </summary>
+    private const int MaxQueuedSubChunks = 50;
 
     private const long NoSampleReceivedTicks = -1;
 
@@ -44,13 +67,14 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
 
     private readonly Lock sync = new();
 
-    private double leftPeakAmplitude;
-    private double rightPeakAmplitude;
     private double leftSmoothedLevel;
     private double rightSmoothedLevel;
     private double leftPeakHoldLevel;
     private double rightPeakHoldLevel;
     private long lastSampleTicks = NoSampleReceivedTicks;
+    private double averagePushIntervalMilliseconds;
+    private readonly Queue<double> leftSubChunkPeaks = new();
+    private readonly Queue<double> rightSubChunkPeaks = new();
 
     /// <summary>
     /// 再生波形のバイト列を受け取り、L/Rチャンネル（先頭2ch）のフレーム内最大振幅を求めて保持する。
@@ -86,6 +110,10 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
             return;
         }
 
+        // サブチャンク(約SubChunkMilliseconds分)ごとの最大振幅を求め、後でパイプライン式に
+        // 段階的に消費できるようにする。排他モードでは1回の呼び出しが数十ms分を一括で含むため、
+        // 全体の最大値のみではカクつきが目立つ。
+        var subChunkFrameCount = Math.Max(1, (int)(format.SampleRate * SubChunkMilliseconds / 1000.0));
         var leftMax = 0.0;
         var rightMax = 0.0;
 
@@ -108,21 +136,34 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
             {
                 rightMax = rightSample;
             }
+
+            var isLastFrame = frame == frameCount - 1;
+            var isSubChunkBoundary = (frame + 1) % subChunkFrameCount == 0;
+            if (isSubChunkBoundary || isLastFrame)
+            {
+                lock (sync)
+                {
+                    EnqueueSubChunkPeak(leftSubChunkPeaks, leftMax);
+                    EnqueueSubChunkPeak(rightSubChunkPeaks, rightMax);
+                }
+
+                leftMax = 0.0;
+                rightMax = 0.0;
+            }
         }
 
         lock (sync)
         {
-            if (leftMax > leftPeakAmplitude)
+            var now = Environment.TickCount64;
+            if (lastSampleTicks != NoSampleReceivedTicks)
             {
-                leftPeakAmplitude = leftMax;
+                var interval = (double)(now - lastSampleTicks);
+                averagePushIntervalMilliseconds = averagePushIntervalMilliseconds <= 0.0
+                    ? interval
+                    : averagePushIntervalMilliseconds + (interval - averagePushIntervalMilliseconds) * PushIntervalAverageFactor;
             }
 
-            if (rightMax > rightPeakAmplitude)
-            {
-                rightPeakAmplitude = rightMax;
-            }
-
-            lastSampleTicks = Environment.TickCount64;
+            lastSampleTicks = now;
         }
     }
 
@@ -131,30 +172,80 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
     /// </summary>
     public (ChannelLevel Left, ChannelLevel Right) GetLevels()
     {
-        double leftAmplitude;
-        double rightAmplitude;
         bool isSilentTimeout;
+        double[] leftSteps;
+        double[] rightSteps;
 
         lock (sync)
         {
+            var silenceTimeoutMilliseconds = GetAdaptiveSilenceTimeoutMilliseconds();
             isSilentTimeout = lastSampleTicks == NoSampleReceivedTicks
-                || Environment.TickCount64 - lastSampleTicks > SilenceTimeout.TotalMilliseconds;
+                || Environment.TickCount64 - lastSampleTicks > silenceTimeoutMilliseconds;
 
-            leftAmplitude = isSilentTimeout ? 0.0 : leftPeakAmplitude;
-            rightAmplitude = isSilentTimeout ? 0.0 : rightPeakAmplitude;
-
-            // 取得済みのピーク振幅は毎回クリアし、次回GetLevels呼び出しまでの区間のピークを新たに蓄積する。
-            leftPeakAmplitude = 0.0;
-            rightPeakAmplitude = 0.0;
+            // キューに溜まっている全サブチャンクピークを取り出し、時系列順に複数ステップとして扱う。
+            // これにより、排他モードのように1回のPushSamplesが数十ms分を一括で含む場合でも、
+            // UI呼び出し毎に複数の時間ステップ分の追従/減衰を段階的に計算できる。
+            leftSteps = DequeueAll(leftSubChunkPeaks);
+            rightSteps = DequeueAll(rightSubChunkPeaks);
         }
 
-        var leftTarget = AmplitudeToLevel(leftAmplitude);
-        var rightTarget = AmplitudeToLevel(rightAmplitude);
+        if (isSilentTimeout)
+        {
+            leftSteps = [0.0];
+            rightSteps = [0.0];
+        }
+        else if (leftSteps.Length == 0)
+        {
+            // サブチャンクがまだ蓄積されていない(共有モード等で前回呼び出しから短時間しか経過していない)場合は、
+            // 現在の表示値を維持するために現在の平滑化済みレベルを目標として渡す。
+            leftSteps = [AmplitudeLevelFromSmoothed(leftSmoothedLevel)];
+            rightSteps = [AmplitudeLevelFromSmoothed(rightSmoothedLevel)];
+        }
 
-        var left = BuildLevel(leftTarget, ref leftSmoothedLevel, ref leftPeakHoldLevel);
-        var right = BuildLevel(rightTarget, ref rightSmoothedLevel, ref rightPeakHoldLevel);
+        ChannelLevel left = default;
+        ChannelLevel right = default;
+        foreach (var step in leftSteps)
+        {
+            left = BuildLevel(step, ref leftSmoothedLevel, ref leftPeakHoldLevel);
+        }
+
+        foreach (var step in rightSteps)
+        {
+            right = BuildLevel(step, ref rightSmoothedLevel, ref rightPeakHoldLevel);
+        }
 
         return (left, right);
+    }
+
+    /// <summary>平滑化済みレベル(0〜LevelSteps)を、そのまま目標値として使える形で返す。</summary>
+    private static double AmplitudeLevelFromSmoothed(double smoothedLevel) => smoothedLevel;
+
+    /// <summary>キュー内の全要素を振幅から表示レベルに変換した上で配列として取り出し、キューを空にする。</summary>
+    private static double[] DequeueAll(Queue<double> queue)
+    {
+        if (queue.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new double[queue.Count];
+        for (var i = 0; i < result.Length; i++)
+        {
+            result[i] = AmplitudeToLevel(queue.Dequeue());
+        }
+
+        return result;
+    }
+
+    /// <summary>サブチャンクピークをキューに追加し、上限件数を超えた場合は最も古い要素を破棄する。
+    /// 呼び出し側は必ず <see cref="sync"/> を保持した状態で呼ぶこと。</summary>
+    private static void EnqueueSubChunkPeak(Queue<double> queue, double peak)
+    {
+        queue.Enqueue(peak);
+        while (queue.Count > MaxQueuedSubChunks)
+        {
+            queue.Dequeue();
+        }
     }
 
     /// <summary>
@@ -164,15 +255,30 @@ public sealed class ChannelLevelMeterService : IChannelLevelMeterService
     {
         lock (sync)
         {
-            leftPeakAmplitude = 0.0;
-            rightPeakAmplitude = 0.0;
             lastSampleTicks = NoSampleReceivedTicks;
+            averagePushIntervalMilliseconds = 0.0;
+            leftSubChunkPeaks.Clear();
+            rightSubChunkPeaks.Clear();
         }
 
         leftSmoothedLevel = 0.0;
         rightSmoothedLevel = 0.0;
         leftPeakHoldLevel = 0.0;
         rightPeakHoldLevel = 0.0;
+    }
+
+    /// <summary>デバイス/共有・排他モードによって異なるPushSamplesの実測間隔に応じ、
+    /// 無音判定閾値を動的に引き上げる。実測間隔が薄い（未受信）間は最小値を返す。
+    /// 呼び出し側は必ず <see cref="sync"/> を保持した状態で呼ぶこと。</summary>
+    private double GetAdaptiveSilenceTimeoutMilliseconds()
+    {
+        if (averagePushIntervalMilliseconds <= 0.0)
+        {
+            return MinSilenceTimeoutMilliseconds;
+        }
+
+        var adaptive = averagePushIntervalMilliseconds * SilenceTimeoutIntervalMultiplier;
+        return Math.Clamp(adaptive, MinSilenceTimeoutMilliseconds, MaxSilenceTimeoutMilliseconds);
     }
 
     /// <summary>振幅の絶対値(0.0〜1.0)をデシベル経由で0〜<see cref="LevelSteps"/>の目標レベルへ変換する。</summary>

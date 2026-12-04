@@ -29,9 +29,31 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
     /// この値未満になったら0へスナップし、停止時に最下段が薄暗く点灯し続けるのを防ぐ。</summary>
     private const double LevelSnapToZeroThreshold = 0.05;
 
-    /// <summary>再生停止とみなすまでの、最終サンプル受信からの猶予時間。オーディオコールバックと
-    /// UI側のポーリング間隔のずれによる誤検出（無音判定のちらつき）を防ぐためのバッファ。</summary>
-    private static readonly TimeSpan SilenceTimeout = TimeSpan.FromMilliseconds(150);
+    /// <summary>再生停止とみなすまでの、最終サンプル受信からの猶予時間の下限値。WASAPI共有/排他モードで
+    /// PushSamplesの実際のコールバック間隔が異なるため、実測された平均プッシュ間隔に応じて
+    /// <see cref="GetAdaptiveSilenceTimeoutMilliseconds"/>で動的に引き上げる。</summary>
+    private const double MinSilenceTimeoutMilliseconds = 150.0;
+
+    /// <summary>適応的な無音判定閾値の上限値。</summary>
+    private const double MaxSilenceTimeoutMilliseconds = 800.0;
+
+    /// <summary>適応的な無音判定閾値を、実測平均プッシュ間隔の何倍に設定するか。</summary>
+    private const double SilenceTimeoutIntervalMultiplier = 4.0;
+
+    /// <summary>実測プッシュ間隔の指数移動平均を更新する係数（0〜1）。</summary>
+    private const double PushIntervalAverageFactor = 0.1;
+
+    /// <summary>
+    /// サブチャンク分割の時間幅(ミリ秒)。排他モードのように1回のPushSamplesが数十ms分を一括で届ける場合でも、
+    /// 共有モードの実測間隔(約10ms)相当の粒度でレベル更新を行い、表示の滑らかさを揃える。
+    /// </summary>
+    private const double SubChunkMilliseconds = 10.0;
+
+    /// <summary>
+    /// 1回GetBandLevels呼び出しで適用する最大ステップ数。長時間GetBandLevelsが呼ばれなかった場合に
+    /// 蓄積イベント数が肥大化して不自然な急速遷移になるのを防ぐ歯止め。
+    /// </summary>
+    private const int MaxAppliedSubChunkSteps = 50;
 
     /// <summary>最終サンプル受信時刻が未設定であることを示す番兵値。</summary>
     private const long NoSampleReceivedTicks = -1;
@@ -75,6 +97,8 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
     private int sampleCount;
     private int sampleRate = DefaultSampleRate;
     private long lastSampleTicks = NoSampleReceivedTicks;
+    private double averagePushIntervalMilliseconds;
+    private int pendingSubChunkSteps;
 
     private readonly double[] peakLevels = new double[BandCount];
     private readonly double[] smoothedLevels = new double[BandCount];
@@ -111,6 +135,12 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
         var containerBits = bytesPerSample * 8;
         var frameCount = buffer.Length / frameSize;
 
+        // サブチャンク(約SubChunkMilliseconds分)ごとの到着イベント数を数える。排他モードのように
+        // 1回の呼び出しが数十ms分を一括で含む場合でも、GetBandLevels側でこのカウント分だけ
+        // レベル更新を複数ステップ適用し、表示の滑らかさを共有モードに近づける。
+        var subChunkFrameCount = Math.Max(1, (int)(format.SampleRate * SubChunkMilliseconds / 1000.0));
+        var newSubChunkSteps = frameCount > 0 ? Math.Max(1, frameCount / subChunkFrameCount) : 0;
+
         lock (sync)
         {
             sampleRate = format.SampleRate;
@@ -139,7 +169,18 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
 
             // 「音声データが実際に流れてきた時刻」を記録する。GetBandLevels側で
             // この時刻からの経過時間を見て、再生が止まっているかどうかを判定する。
-            lastSampleTicks = Environment.TickCount64;
+            var now = Environment.TickCount64;
+            if (lastSampleTicks != NoSampleReceivedTicks)
+            {
+                var interval = (double)(now - lastSampleTicks);
+                averagePushIntervalMilliseconds = averagePushIntervalMilliseconds <= 0.0
+                    ? interval
+                    : averagePushIntervalMilliseconds + (interval - averagePushIntervalMilliseconds) * PushIntervalAverageFactor;
+            }
+
+            lastSampleTicks = now;
+
+            pendingSubChunkSteps = Math.Min(MaxAppliedSubChunkSteps, pendingSubChunkSteps + newSubChunkSteps);
         }
     }
 
@@ -153,6 +194,7 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
         int fftLength;
         int currentSampleRate;
         bool isSilentTimeout;
+        int steps;
 
         lock (sync)
         {
@@ -164,7 +206,13 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
             // オーディオコールバックとUI側ポーリングの間隔のずれによる瞬間的な誤検出を避けるため、
             // 単純な「前回呼び出し以降にデータが来たか」ではなく、経過時間ベースで判定する。
             isSilentTimeout = lastSampleTicks == NoSampleReceivedTicks
-                || Environment.TickCount64 - lastSampleTicks > SilenceTimeout.TotalMilliseconds;
+                || Environment.TickCount64 - lastSampleTicks > GetAdaptiveSilenceTimeoutMilliseconds();
+
+            // 前回呼び出し以降に到着したサブチャンク数を取得し、複数ステップ分の追従/減衰を
+            // 一気に計算する。排他モードのように1回のPushSamplesが数十ms分を一括で含む場合でも、
+            // 表示の更新粒度を共有モード相当に細かく保てる。
+            steps = Math.Max(1, pendingSubChunkSteps);
+            pendingSubChunkSteps = 0;
 
             if (isSilentTimeout)
             {
@@ -174,7 +222,7 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
                 // なめらかにゼロへ近づいていく。
                 var silence = new double[BandCount];
                 Array.Fill(silence, MinDecibel);
-                return BuildLevels(silence);
+                return BuildLevels(silence, 1);
             }
 
             if (sampleCount < fftLength)
@@ -182,10 +230,10 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
                 // 再生開始直後などでリングバッファにFFTに必要な分のサンプルがまだ蓄積されていない場合。
                 var silence = new double[BandCount];
                 Array.Fill(silence, MinDecibel);
-                return BuildLevels(silence);
+                return BuildLevels(silence, 1);
             }
 
-            // リングバッファの書き込み位置（writeIndex）を終端として、直近fftLength件分の
+            // リングバッファの書き込み位置
             // サンプルを時系列順に並べ直す。MaxFftLength * 2を足してから剰余を取ることで、
             // writeIndex - fftLengthが負になる場合でも正しく巻き戻したインデックスを得られる。
             windowSamples = new float[fftLength];
@@ -200,7 +248,20 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
         // 最後に平滑化・ピークホールドを適用して表示用レベルを算出する。
         var magnitudes = ComputeMagnitudes(windowSamples, fftLength);
         var bandDecibels = MapToBandDecibels(magnitudes, fftLength, currentSampleRate);
-        return BuildLevels(bandDecibels);
+        return BuildLevels(bandDecibels, steps);
+    }
+
+    /// <summary>デバイス/共有・排他モードによって異なるPushSamplesの実測間隔に応じ、
+    /// 無音判定閾値を動的に引き上げる。呼び出し側は必ず <see cref="sync"/> を保持した状態で呼ぶこと。</summary>
+    private double GetAdaptiveSilenceTimeoutMilliseconds()
+    {
+        if (averagePushIntervalMilliseconds <= 0.0)
+        {
+            return MinSilenceTimeoutMilliseconds;
+        }
+
+        var adaptive = averagePushIntervalMilliseconds * SilenceTimeoutIntervalMultiplier;
+        return Math.Clamp(adaptive, MinSilenceTimeoutMilliseconds, MaxSilenceTimeoutMilliseconds);
     }
 
     /// <summary>
@@ -215,6 +276,8 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
             writeIndex = 0;
             sampleCount = 0;
             lastSampleTicks = NoSampleReceivedTicks;
+            averagePushIntervalMilliseconds = 0.0;
+            pendingSubChunkSteps = 0;
         }
 
         Array.Clear(peakLevels);
@@ -354,7 +417,7 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
     /// アタック/リリース方式の平滑化とピークホールドを適用して、UI表示に適した
     /// なめらかな値を生成する。
     /// </summary>
-    private SpectrumBandLevel[] BuildLevels(double[] bandDecibels)
+    private SpectrumBandLevel[] BuildLevels(double[] bandDecibels, int steps)
     {
         var result = new SpectrumBandLevel[BandCount];
 
@@ -370,11 +433,14 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
             // 音量が大きくなる方向（アタック）は素早く反応させ、小さくなる方向（リリース）は
             // ゆっくり追従させることで、フレームごとの瞬間的な変動を平滑化し、
             // バーの上下動をなめらかに見せる（アナログのVUメーター等と同様の考え方）。
-            var factor = target > smoothedLevels[b] ? LevelAttackFactor : LevelReleaseFactor;
-            smoothedLevels[b] += (target - smoothedLevels[b]) * factor;
-            if (target <= 0 && smoothedLevels[b] < LevelSnapToZeroThreshold)
+            for (var step = 0; step < steps; step++)
             {
-                smoothedLevels[b] = 0;
+                var factor = target > smoothedLevels[b] ? LevelAttackFactor : LevelReleaseFactor;
+                smoothedLevels[b] += (target - smoothedLevels[b]) * factor;
+                if (target <= 0 && smoothedLevels[b] < LevelSnapToZeroThreshold)
+                {
+                    smoothedLevels[b] = 0;
+                }
             }
 
             var level = smoothedLevels[b];
@@ -388,7 +454,7 @@ public sealed class SpectrumAnalyzerService : ISpectrumAnalyzerService
             }
             else
             {
-                peakLevels[b] = Math.Max(level, peakLevels[b] - PeakDecayPerUpdate);
+                peakLevels[b] = Math.Max(level, peakLevels[b] - PeakDecayPerUpdate * steps);
             }
 
             if (target <= 0 && peakLevels[b] < LevelSnapToZeroThreshold)
